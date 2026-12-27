@@ -8,6 +8,7 @@ import {
   PhaseRow,
   SHEET_ID,
   SheetSnapshot,
+  TransactionRow,
   TripBucketRow,
 } from '../types/budget';
 import { signOutGoogle } from './googleAuth';
@@ -198,6 +199,7 @@ export async function loadSheetSnapshot(accessToken: string): Promise<SheetSnaps
     rawPhases,
     rawPhaseBudgets,
     rawTrips,
+    rawTransactions,
     rawLongTermPlan,
     rawDashboard,
   ] = await Promise.all([
@@ -205,6 +207,7 @@ export async function loadSheetSnapshot(accessToken: string): Promise<SheetSnaps
     fetchTabValues('phases', accessToken),
     fetchTabValues('phase_budgets', accessToken),
     fetchTabValues('trip_buckets', accessToken),
+    fetchTabValues('transactions', accessToken),
     fetchTabValues('long_term_plan', accessToken),
     fetchTabValues('dashboard', accessToken),
   ]);
@@ -284,6 +287,20 @@ export async function loadSheetSnapshot(accessToken: string): Promise<SheetSnaps
       cum_house_fund: parseNumber(r.cum_house_fund),
     }));
 
+  const transactions: TransactionRow[] = rawTransactions
+    .filter((r) => r.tx_id || r.month)
+    .map((r) => ({
+      tx_id: parseString(r.tx_id),
+      tx_date: parseString(r.tx_date),
+      month: parseString(r.month),
+      description: parseString(r.description),
+      amount: parseNumber(r.amount),
+      type: parseString(r.type) || 'expense',
+      category: parseString(r.category) || 'Uncategorized',
+      phase: (parseString(r.phase) || 'historical') as TransactionRow['phase'],
+      trip_id: parseString(r.trip_id),
+    }));
+
   const dashboardMetrics: DashboardMetricRow[] = rawDashboard
     .filter((r) => r.Metric)
     .map((r) => ({
@@ -298,6 +315,7 @@ export async function loadSheetSnapshot(accessToken: string): Promise<SheetSnaps
     phases,
     phaseBudgets,
     tripBuckets,
+    transactions,
     sheetPlan,
     dashboardMetrics,
     loadedAt: new Date().toISOString(),
@@ -384,5 +402,118 @@ export async function updateTripBucketCells(
     updates.push({ range, values: [[value]] });
   }
 
+  await batchUpdateRanges(accessToken, updates);
+}
+
+async function clearRanges(accessToken: string, ranges: string[]): Promise<void> {
+  if (!ranges.length) return;
+  const url = `https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values:batchClear`;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ ranges }),
+  });
+
+  if (res.status === 401) {
+    signOutGoogle();
+    throw new Error('Your Google session expired. Sign in again to save changes.');
+  }
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Sheets clear failed (${res.status}): ${body.slice(0, 180)}`);
+  }
+}
+
+/**
+ * Explicit confirmed save for `phases` and `phase_budgets` tabs.
+ * Maps every row by the Sheet's existing header row so column order is always preserved.
+ */
+export async function savePhasesToSheet(
+  accessToken: string,
+  phases: PhaseRow[],
+  phaseBudgets: PhaseBudgetRow[],
+): Promise<void> {
+  const [rawPhases, rawBudgets] = await Promise.all([
+    fetchTabRawValues('phases', accessToken),
+    fetchTabRawValues('phase_budgets', accessToken),
+  ]);
+
+  const phaseHeaders = (rawPhases[0] ?? [
+    'phase_id',
+    'label',
+    'start_month',
+    'end_month',
+    'duration_months',
+    'recurring_income',
+    'lump_sum_income',
+    'effective_monthly_income',
+    'notes',
+  ]).map((h) => h.trim());
+
+  const budgetHeaders = (rawBudgets[0] ?? [
+    'id',
+    'phase_id',
+    'type',
+    'category',
+    'monthly_amount',
+    'notes',
+  ]).map((h) => h.trim());
+
+  const phaseRowsValues = phases.map((p) => {
+    const record: Record<string, unknown> = {
+      phase_id: p.phase_id,
+      label: p.label,
+      start_month: p.start_month,
+      end_month: p.end_month,
+      duration_months: p.duration_months,
+      recurring_income: p.recurring_income,
+      lump_sum_income: p.lump_sum_income,
+      effective_monthly_income: p.effective_monthly_income,
+      notes: p.notes ?? '',
+    };
+    return phaseHeaders.map((h) => record[h] ?? '');
+  });
+
+  const budgetRowsValues = phaseBudgets.map((b) => {
+    const record: Record<string, unknown> = {
+      id: b.id,
+      phase_id: b.phase_id,
+      type: b.type,
+      category: b.category,
+      monthly_amount: b.monthly_amount,
+      notes: b.notes ?? '',
+    };
+    return budgetHeaders.map((h) => record[h] ?? '');
+  });
+
+  const rangesToClear: string[] = [];
+  if (rawPhases.length > 1) {
+    rangesToClear.push(
+      `phases!A2:${colIndexToLetter(phaseHeaders.length - 1)}${rawPhases.length}`,
+    );
+  }
+  if (rawBudgets.length > 1) {
+    rangesToClear.push(
+      `phase_budgets!A2:${colIndexToLetter(budgetHeaders.length - 1)}${rawBudgets.length}`,
+    );
+  }
+  await clearRanges(accessToken, rangesToClear);
+
+  const updates: Array<{ range: string; values: unknown[][] }> = [];
+  if (phaseRowsValues.length > 0) {
+    updates.push({
+      range: `phases!A2:${colIndexToLetter(phaseHeaders.length - 1)}${phaseRowsValues.length + 1}`,
+      values: phaseRowsValues,
+    });
+  }
+  if (budgetRowsValues.length > 0) {
+    updates.push({
+      range: `phase_budgets!A2:${colIndexToLetter(budgetHeaders.length - 1)}${budgetRowsValues.length + 1}`,
+      values: budgetRowsValues,
+    });
+  }
   await batchUpdateRanges(accessToken, updates);
 }

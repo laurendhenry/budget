@@ -13,12 +13,7 @@ export type BudgetCategory =
   | 'Academic'
   | 'Unplanned';
 
-export type FuturePhaseId =
-  | 'spring_2027_school'
-  | 'transition_summer_2027'
-  | 'ft_with_parents'
-  | 'ft_nomad'
-  | 'ft_post_grad';
+export type FuturePhaseId = string;
 
 export type PhaseId = 'historical' | FuturePhaseId;
 
@@ -39,6 +34,7 @@ export interface PhaseRow {
   lump_sum_income: number;
   effective_monthly_income: number;
   notes: string;
+  isCustom?: boolean;
 }
 
 export interface PhaseBudgetRow {
@@ -93,6 +89,18 @@ export interface DashboardMetricRow {
   Notes: string;
 }
 
+export interface TransactionRow {
+  tx_id: string;
+  tx_date: string;
+  month: string;
+  description: string;
+  amount: number; // negative = expense, positive = income/reimbursement
+  type: string;
+  category: string;
+  phase: PhaseId;
+  trip_id: string;
+}
+
 export interface BudgetConfig {
   checking_floor: number;
   starting_checking_balance: number;
@@ -112,6 +120,7 @@ export interface SheetSnapshot {
   phases: PhaseRow[];
   phaseBudgets: PhaseBudgetRow[];
   tripBuckets: TripBucketRow[];
+  transactions: TransactionRow[];
   sheetPlan: LongTermPlanSheetRow[];
   dashboardMetrics: DashboardMetricRow[];
   loadedAt: string;

@@ -6,16 +6,18 @@ import {
   RefreshCw,
   SlidersHorizontal,
 } from 'lucide-react';
+import { ActualsHealthCheck } from './components/ActualsHealthCheck';
 import { AssumptionsDrawer } from './components/AssumptionsDrawer';
 import { CashFlowChart } from './components/CashFlowChart';
+import { HistoryDashboard } from './components/HistoryDashboard';
 import { KpiBar } from './components/KpiBar';
 import { PhaseBudgetEditor } from './components/PhaseBudgetEditor';
 import { ReconciliationBadge } from './components/ReconciliationBadge';
 import { TripBucketsTab } from './components/TripBucketsTab';
 import {
   loadSheetSnapshot,
+  savePhasesToSheet,
   updateConfigCell,
-  updatePhaseBudgetCell,
   updateTripBucketCells,
 } from './data/dataAdapter';
 import {
@@ -27,6 +29,8 @@ import {
 import { computeLongTermPlan } from './lib/engine';
 import {
   BudgetConfig,
+  FuturePhaseId,
+  PhaseRow,
   SHEET_URL,
   SheetSnapshot,
   TripBucketRow,
@@ -43,8 +47,11 @@ export default function App() {
   const [savingCount, setSavingCount] = useState(0);
   const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [phasesDirty, setPhasesDirty] = useState(false);
 
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'trips'>('dashboard');
+  const [activeTab, setActiveTab] = useState<
+    'dashboard' | 'budget' | 'trips' | 'history'
+  >('dashboard');
   const [assumptionsOpen, setAssumptionsOpen] = useState(false);
 
   // Debounce timers for rapid typing in numeric inputs
@@ -56,6 +63,7 @@ export default function App() {
     try {
       const data = await loadSheetSnapshot(token);
       setSnapshot(data);
+      setPhasesDirty(false);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to load Google Sheet.';
       setError(msg);
@@ -124,16 +132,31 @@ export default function App() {
     setError(null);
   };
 
+  const tripsWithLiveActuals = useMemo(() => {
+    if (!snapshot) return [];
+    const spentByTrip = new Map<string, number>();
+    for (const tx of snapshot.transactions) {
+      if (!tx.trip_id) continue;
+      // Expenses are negative in transactions; offsets/reimbursements are positive
+      spentByTrip.set(tx.trip_id, (spentByTrip.get(tx.trip_id) ?? 0) - tx.amount);
+    }
+    return snapshot.tripBuckets.map((trip) => {
+      const txSpent = spentByTrip.get(trip.trip_id);
+      if (txSpent === undefined) return trip;
+      return { ...trip, actual_spent: Math.max(0, txSpent) };
+    });
+  }, [snapshot]);
+
   const summary = useMemo(() => {
     if (!snapshot) return null;
     return computeLongTermPlan(
       snapshot.config,
       snapshot.phases,
       snapshot.phaseBudgets,
-      snapshot.tripBuckets,
+      tripsWithLiveActuals,
       snapshot.sheetPlan,
     );
-  }, [snapshot]);
+  }, [snapshot, tripsWithLiveActuals]);
 
   const handleUpdateConfig = (patch: Partial<BudgetConfig>) => {
     setSnapshot((prev) =>
@@ -158,10 +181,131 @@ export default function App() {
           }
         : prev,
     );
-    if (!accessToken) return;
-    scheduleWrite(`phase:${id}`, () =>
-      updatePhaseBudgetCell(accessToken, id, monthlyAmount),
+    setPhasesDirty(true);
+  };
+
+  const handleAddCategory = (
+    phaseId: FuturePhaseId,
+    category: string,
+    type: 'expense' | 'savings' | 'giving',
+  ) => {
+    const id = `${phaseId}_${category.replace(/\s+/g, '_')}`;
+    const newRow = {
+      id,
+      phase_id: phaseId,
+      type,
+      category,
+      monthly_amount: 0,
+      notes: '',
+    };
+    setSnapshot((prev) =>
+      prev ? { ...prev, phaseBudgets: [...prev.phaseBudgets, newRow] } : prev,
     );
+    setPhasesDirty(true);
+  };
+
+  const handleRemoveCategory = (id: string) => {
+    setSnapshot((prev) =>
+      prev
+        ? {
+            ...prev,
+            phaseBudgets: prev.phaseBudgets.filter((r) => r.id !== id),
+          }
+        : prev,
+    );
+    setPhasesDirty(true);
+  };
+
+  const handleCreatePhase = (
+    phase: PhaseRow,
+    copyFromPhaseId?: FuturePhaseId,
+  ) => {
+    if (!snapshot) return;
+    const sourceRows = copyFromPhaseId
+      ? snapshot.phaseBudgets.filter((r) => r.phase_id === copyFromPhaseId)
+      : [
+          { category: 'Housing', type: 'expense' as const, monthly_amount: 0 },
+          { category: 'Groceries', type: 'expense' as const, monthly_amount: 350 },
+          { category: 'Eating Out', type: 'expense' as const, monthly_amount: 260 },
+          { category: 'Gas & Transit', type: 'expense' as const, monthly_amount: 40 },
+          { category: 'Travel', type: 'expense' as const, monthly_amount: 0 },
+          { category: 'Shopping', type: 'expense' as const, monthly_amount: 120 },
+          { category: 'Fun', type: 'expense' as const, monthly_amount: 180 },
+          { category: 'Health', type: 'expense' as const, monthly_amount: 60 },
+          { category: 'Academic', type: 'expense' as const, monthly_amount: 0 },
+          { category: 'Unplanned', type: 'expense' as const, monthly_amount: 150 },
+          { category: '401(k)', type: 'savings' as const, monthly_amount: 2125 },
+          { category: 'IRA', type: 'savings' as const, monthly_amount: 625 },
+          { category: 'House-at-25 Fund', type: 'savings' as const, monthly_amount: 1000 },
+          { category: 'Giving', type: 'giving' as const, monthly_amount: 0 },
+        ];
+
+    const copiedRows = sourceRows.map((r) => ({
+      id: `${phase.phase_id}_${r.category.replace(/\s+/g, '_')}`,
+      phase_id: phase.phase_id,
+      type: (r.type as 'expense' | 'savings' | 'giving') || 'expense',
+      category: r.category,
+      monthly_amount: r.monthly_amount,
+      notes: '',
+    }));
+
+    setSnapshot((prev) =>
+      prev
+        ? {
+            ...prev,
+            phases: [...prev.phases, phase],
+            phaseBudgets: [...prev.phaseBudgets, ...copiedRows],
+          }
+        : prev,
+    );
+    setPhasesDirty(true);
+  };
+
+  const handleUpdatePhaseMeta = (
+    phaseId: FuturePhaseId,
+    patch: Partial<PhaseRow>,
+  ) => {
+    setSnapshot((prev) =>
+      prev
+        ? {
+            ...prev,
+            phases: prev.phases.map((p) =>
+              p.phase_id === phaseId ? { ...p, ...patch } : p,
+            ),
+          }
+        : prev,
+    );
+    setPhasesDirty(true);
+  };
+
+  const handleDeletePhase = (phaseId: FuturePhaseId) => {
+    setSnapshot((prev) =>
+      prev
+        ? {
+            ...prev,
+            phases: prev.phases.filter((p) => p.phase_id !== phaseId),
+            phaseBudgets: prev.phaseBudgets.filter((r) => r.phase_id !== phaseId),
+          }
+        : prev,
+    );
+    setPhasesDirty(true);
+  };
+
+  const handleSavePhasesToSheet = () => {
+    if (!accessToken || !snapshot) return;
+    void runWrite(async () => {
+      await savePhasesToSheet(
+        accessToken,
+        snapshot.phases,
+        snapshot.phaseBudgets,
+      );
+      await fetchSheet(accessToken);
+    });
+  };
+
+  const handleDiscardPhaseChanges = () => {
+    if (!accessToken) return;
+    void fetchSheet(accessToken);
   };
 
   const handleToggleTrip = (tripId: string) => {
@@ -259,6 +403,17 @@ export default function App() {
                 </button>
                 <button
                   type="button"
+                  onClick={() => setActiveTab('budget')}
+                  className={`rounded-md px-3 py-1.5 font-medium transition ${
+                    activeTab === 'budget'
+                      ? 'bg-zinc-800 text-zinc-100'
+                      : 'text-zinc-500 hover:text-zinc-300'
+                  }`}
+                >
+                  Budget
+                </button>
+                <button
+                  type="button"
                   onClick={() => setActiveTab('trips')}
                   className={`rounded-md px-3 py-1.5 font-medium transition ${
                     activeTab === 'trips'
@@ -266,8 +421,19 @@ export default function App() {
                       : 'text-zinc-500 hover:text-zinc-300'
                   }`}
                 >
-                  Trip Buckets{' '}
+                  Trips{' '}
                   <span className="num ml-1 text-emerald-400">{activeTripCount}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('history')}
+                  className={`rounded-md px-3 py-1.5 font-medium transition ${
+                    activeTab === 'history'
+                      ? 'bg-zinc-800 text-zinc-100'
+                      : 'text-zinc-500 hover:text-zinc-300'
+                  }`}
+                >
+                  History
                 </button>
               </nav>
             )}
@@ -378,22 +544,47 @@ export default function App() {
           <>
             <KpiBar config={snapshot.config} summary={summary} />
 
-            {activeTab === 'dashboard' ? (
+            {activeTab === 'dashboard' && (
               <div className="space-y-5">
                 <CashFlowChart rows={summary.rows} config={snapshot.config} />
-                <PhaseBudgetEditor
+                <ActualsHealthCheck
+                  transactions={snapshot.transactions}
                   phases={snapshot.phases}
                   phaseBudgets={snapshot.phaseBudgets}
-                  planRows={summary.rows}
-                  onUpdateRow={handleUpdatePhaseRow}
                 />
               </div>
-            ) : (
+            )}
+
+            {activeTab === 'budget' && (
+              <PhaseBudgetEditor
+                phases={snapshot.phases}
+                phaseBudgets={snapshot.phaseBudgets}
+                planRows={summary.rows}
+                trips={summary.trips}
+                isDirty={phasesDirty}
+                isSaving={savingCount > 0}
+                onSaveToSheet={handleSavePhasesToSheet}
+                onDiscardChanges={handleDiscardPhaseChanges}
+                onUpdateRow={handleUpdatePhaseRow}
+                onAddCategory={handleAddCategory}
+                onRemoveCategory={handleRemoveCategory}
+                onCreatePhase={handleCreatePhase}
+                onUpdatePhaseMeta={handleUpdatePhaseMeta}
+                onDeletePhase={handleDeletePhase}
+                onToggleTrip={handleToggleTrip}
+              />
+            )}
+
+            {activeTab === 'trips' && (
               <TripBucketsTab
                 trips={summary.trips}
                 onToggleTrip={handleToggleTrip}
                 onUpdateTrip={handleUpdateTrip}
               />
+            )}
+
+            {activeTab === 'history' && (
+              <HistoryDashboard transactions={snapshot.transactions} />
             )}
           </>
         )}
@@ -401,7 +592,7 @@ export default function App() {
 
       <footer className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 border-t border-zinc-800 px-4 py-4 text-[11px] text-zinc-500 sm:px-6">
         <span>
-          Source: 2027 Budget &amp; Trip Bucket Tracker (DB v1) · transactions ignored in v1
+          Source: 2027 Budget &amp; Trip Bucket Tracker (DB v1) · transactions read-only
         </span>
       </footer>
 

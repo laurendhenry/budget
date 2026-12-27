@@ -29,6 +29,25 @@ function parseLocalDate(isoDate: string): Date | null {
   return new Date(year, month - 1, day);
 }
 
+export function isMonthInRange(
+  month: string,
+  startMonth: string,
+  endMonth: string,
+): boolean {
+  if (!startMonth || !endMonth) return false;
+  return month >= startMonth && month <= endMonth;
+}
+
+export function getMonthDiffInclusive(
+  startMonth: string,
+  endMonth: string,
+): number {
+  const [sy, sm] = startMonth.split('-').map(Number);
+  const [ey, em] = endMonth.split('-').map(Number);
+  if (!sy || !sm || !ey || !em) return 1;
+  return Math.max(1, (ey - sy) * 12 + (em - sm) + 1);
+}
+
 export function getPhaseForMonth(year: number, monthIndex: number): FuturePhaseId {
   if (year === 2027) {
     if (monthIndex >= 1 && monthIndex <= 5) return 'spring_2027_school';
@@ -37,6 +56,43 @@ export function getPhaseForMonth(year: number, monthIndex: number): FuturePhaseI
     return 'ft_with_parents'; // Aug (8), Nov (11), Dec (12)
   }
   return 'ft_post_grad';
+}
+
+/**
+ * Resolves the active phase for a calendar month `YYYY-MM`.
+ * Custom / narrower phases (e.g. `ft_nomad_2028` for `2028-09..2028-09`)
+ * automatically override broader phases like `ft_post_grad` (`2028-01..2030-12`).
+ */
+export function resolvePhaseIdForMonth(
+  month: string,
+  year: number,
+  monthIndex: number,
+  phases: PhaseRow[],
+): FuturePhaseId {
+  // 1. Check custom phases first (most specific / shortest range wins; ties go to latest added)
+  const customMatches = phases.filter(
+    (p) => p.isCustom && isMonthInRange(month, p.start_month, p.end_month),
+  );
+  if (customMatches.length > 0) {
+    customMatches.sort((a, b) => {
+      const durA = getMonthDiffInclusive(a.start_month, a.end_month);
+      const durB = getMonthDiffInclusive(b.start_month, b.end_month);
+      return durA - durB;
+    });
+    return customMatches[0].phase_id;
+  }
+
+  // 2. Fallback to core schedule if that phase still exists
+  const defaultId = getPhaseForMonth(year, monthIndex);
+  if (phases.some((p) => p.phase_id === defaultId)) {
+    return defaultId;
+  }
+
+  // 3. Any remaining matching phase by range
+  const rangeMatch = phases.find((p) =>
+    isMonthInRange(month, p.start_month, p.end_month),
+  );
+  return rangeMatch?.phase_id ?? phases[0]?.phase_id ?? defaultId;
 }
 
 export function getPhaseTotals(
@@ -142,7 +198,7 @@ export function computeTrip(trip: TripBucketRow): TripComputed {
 
 /**
  * Pure 48-month projection engine (2027-01 through 2030-12) driven directly
- * by the live Google Sheet schema (`config`, `phases`, `phase_budgets`, `trip_buckets`).
+ * by the live Google Sheet schema + any local custom/nomad phase overrides.
  */
 export function computeLongTermPlan(
   config: BudgetConfig,
@@ -187,14 +243,14 @@ export function computeLongTermPlan(
     for (let monthIndex = 1; monthIndex <= 12; monthIndex++) {
       const month = `${year}-${pad2(monthIndex)}`;
       const label = `${MONTH_SHORT[monthIndex - 1]} '${String(year).slice(2)}`;
-      const phaseId = getPhaseForMonth(year, monthIndex);
+      const phaseId = resolvePhaseIdForMonth(month, year, monthIndex, phases);
       const phase = phaseMap.get(phaseId);
       const phaseLabel = phase?.label ?? phaseId;
       const totals = getPhaseTotals(phaseBudgets, phaseId);
 
       // Real cash flow: $0 recurring through 2027-06, full FT recurring from 2027-07 onward
       // (avoids using the $2,400 editor average for transition_summer_2027)
-      const isPreFt = year === 2027 && monthIndex <= 6;
+      const isPreFt = year === 2027 && monthIndex <= 6 && !phase?.isCustom;
       const ftPhaseIncome =
         phaseMap.get('ft_with_parents')?.recurring_income ||
         phaseMap.get('ft_post_grad')?.recurring_income ||
@@ -206,14 +262,15 @@ export function computeLongTermPlan(
           ? ftPhaseIncome
           : phase?.recurring_income ?? ftPhaseIncome;
 
-      // Exact one-off income: prefer sheet's long_term_plan value (e.g. $11,500 in 2027-01)
       const sheetRow = sheetPlanMap.get(month);
       const one_off_income =
-        sheetRow !== undefined
-          ? sheetRow.one_off_income
-          : month === '2027-01'
-            ? phase?.lump_sum_income || config.gt_refund_spring_2027_est
-            : 0;
+        phase?.isCustom && phase.lump_sum_income > 0 && month === phase.start_month
+          ? phase.lump_sum_income
+          : sheetRow !== undefined
+            ? sheetRow.one_off_income
+            : month === '2027-01'
+              ? phase?.lump_sum_income || config.gt_refund_spring_2027_est
+              : 0;
       const total_income = recurring_income + one_off_income;
 
       const tripEntry = activeTripsByMonth[month];
