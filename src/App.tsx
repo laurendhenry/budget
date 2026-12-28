@@ -560,6 +560,7 @@ export default function App() {
                 phases={snapshot.phases}
                 phaseBudgets={snapshot.phaseBudgets}
                 planRows={summary.rows}
+                transactions={snapshot.transactions}
                 trips={summary.trips}
                 isDirty={phasesDirty}
                 isSaving={savingCount > 0}

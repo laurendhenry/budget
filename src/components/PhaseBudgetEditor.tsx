@@ -7,6 +7,7 @@ import {
   MonthlyPlanRow,
   PhaseBudgetRow,
   PhaseRow,
+  TransactionRow,
   TripComputed,
 } from '../types/budget';
 
@@ -34,6 +35,7 @@ interface PhaseBudgetEditorProps {
   phases: PhaseRow[];
   phaseBudgets: PhaseBudgetRow[];
   planRows: MonthlyPlanRow[];
+  transactions: TransactionRow[];
   trips: TripComputed[];
   isDirty: boolean;
   isSaving: boolean;
@@ -52,6 +54,18 @@ interface PhaseBudgetEditorProps {
   onToggleTrip: (tripId: string) => void;
 }
 
+type BenchmarkRange = 'off' | 'last3' | 'last6' | '2026' | 'all';
+type BenchmarkMetric = 'avg' | 'median';
+
+function computeMedian(values: number[]): number {
+  if (!values.length) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0
+    ? (sorted[mid - 1] + sorted[mid]) / 2
+    : sorted[mid];
+}
+
 function slugifyId(label: string): string {
   return label
     .toLowerCase()
@@ -63,6 +77,7 @@ export function PhaseBudgetEditor({
   phases,
   phaseBudgets,
   planRows,
+  transactions,
   trips,
   isDirty,
   isSaving,
@@ -82,6 +97,9 @@ export function PhaseBudgetEditor({
   );
   const [modalMode, setModalMode] = useState<'create' | 'duplicate' | null>(null);
   const [newCatChoice, setNewCatChoice] = useState<string>('');
+  const [benchRange, setBenchRange] = useState<BenchmarkRange>('off');
+  const [benchMetric, setBenchMetric] = useState<BenchmarkMetric>('avg');
+  const [benchPhaseFilter, setBenchPhaseFilter] = useState<string>('ALL');
 
   const activePhase =
     phases.find((p) => p.phase_id === selectedPhaseId) ?? phases[0];
@@ -124,6 +142,77 @@ export function PhaseBudgetEditor({
     }
     return map;
   }, [phases, planRows]);
+
+  // Non-trip expense transactions grouped for phase-aware historical benchmarks
+  const nonTripExpenseTx = useMemo(
+    () =>
+      transactions.filter(
+        (t) => t.amount < 0 && t.month && !t.trip_id,
+      ),
+    [transactions],
+  );
+
+  const txCountByPhase = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const t of nonTripExpenseTx) {
+      const p = t.phase || 'historical';
+      map.set(p, (map.get(p) ?? 0) + 1);
+    }
+    return map;
+  }, [nonTripExpenseTx]);
+
+  const benchmark = useMemo(() => {
+    if (benchRange === 'off') return null;
+
+    const phaseFiltered =
+      benchPhaseFilter === 'ALL'
+        ? nonTripExpenseTx
+        : nonTripExpenseTx.filter((t) => (t.phase || 'historical') === benchPhaseFilter);
+
+    const monthsSorted = Array.from(new Set(phaseFiltered.map((t) => t.month))).sort();
+    let keepMonths: Set<string>;
+    if (benchRange === '2026') {
+      keepMonths = new Set(monthsSorted.filter((m) => m.startsWith('2026-')));
+    } else if (benchRange === 'last6') {
+      keepMonths = new Set(monthsSorted.slice(-6));
+    } else if (benchRange === 'last3') {
+      keepMonths = new Set(monthsSorted.slice(-3));
+    } else {
+      keepMonths = new Set(monthsSorted);
+    }
+
+    const activeMonths = Array.from(keepMonths).sort();
+    if (!activeMonths.length) {
+      return { byCategory: new Map<string, number>(), totalMonthly: 0, monthCount: 0 };
+    }
+
+    const byCatMonth = new Map<string, Map<string, number>>();
+    for (const t of phaseFiltered) {
+      if (!keepMonths.has(t.month)) continue;
+      const cat = t.category || 'Uncategorized';
+      let mMap = byCatMonth.get(cat);
+      if (!mMap) {
+        mMap = new Map<string, number>();
+        byCatMonth.set(cat, mMap);
+      }
+      mMap.set(t.month, (mMap.get(t.month) ?? 0) + Math.abs(t.amount));
+    }
+
+    const byCategory = new Map<string, number>();
+    let totalMonthly = 0;
+
+    for (const [cat, mMap] of byCatMonth.entries()) {
+      const series = activeMonths.map((m) => mMap.get(m) ?? 0);
+      const val =
+        benchMetric === 'median'
+          ? computeMedian(series)
+          : series.reduce((s, v) => s + v, 0) / activeMonths.length;
+      byCategory.set(cat, val);
+      totalMonthly += val;
+    }
+
+    return { byCategory, totalMonthly, monthCount: activeMonths.length };
+  }, [benchRange, benchMetric, benchPhaseFilter, nonTripExpenseTx]);
 
   // Trips whose prorated months overlap the selected phase's assigned months
   const overlappingTrips = useMemo(() => {
@@ -222,6 +311,96 @@ export function PhaseBudgetEditor({
         </div>
       </div>
 
+      {/* Historical Benchmark Bar */}
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-950/50 px-3 py-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[11px] font-medium text-zinc-400">Benchmark:</span>
+          <div className="inline-flex rounded-md border border-zinc-800 bg-zinc-900 p-0.5 text-[11px]">
+            {(
+              [
+                ['off', 'Off'],
+                ['last3', '3 Mo'],
+                ['last6', '6 Mo'],
+                ['2026', '2026'],
+                ['all', 'All'],
+              ] as Array<[BenchmarkRange, string]>
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setBenchRange(id)}
+                className={`rounded px-2 py-0.5 font-medium transition ${
+                  benchRange === id
+                    ? 'bg-zinc-700 text-zinc-100'
+                    : 'text-zinc-500 hover:text-zinc-300'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {benchRange !== 'off' && (
+            <>
+              <select
+                value={benchPhaseFilter}
+                onChange={(e) => setBenchPhaseFilter(e.target.value)}
+                aria-label="Filter benchmark by past phase"
+                className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-200 outline-none"
+              >
+                <option value="ALL">All past phases</option>
+                <option value="historical">
+                  Historical ({txCountByPhase.get('historical') ?? 0} tx)
+                </option>
+                {phases.map((p) => {
+                  const count = txCountByPhase.get(p.phase_id) ?? 0;
+                  return (
+                    <option key={p.phase_id} value={p.phase_id} disabled={count === 0}>
+                      {p.label} {count === 0 ? '(no data yet)' : `(${count} tx)`}
+                    </option>
+                  );
+                })}
+              </select>
+
+              <div className="inline-flex rounded-md border border-zinc-800 bg-zinc-900 p-0.5 text-[11px]">
+                {(['avg', 'median'] as BenchmarkMetric[]).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setBenchMetric(m)}
+                    className={`rounded px-2 py-0.5 font-medium capitalize transition ${
+                      benchMetric === m
+                        ? 'bg-zinc-700 text-zinc-100'
+                        : 'text-zinc-500 hover:text-zinc-300'
+                    }`}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+        </div>
+
+        {benchmark && (
+          <span className="num text-[11px] text-zinc-400">
+            {benchmark.monthCount > 0 ? (
+              <>
+                {benchMetric === 'median' ? 'Median' : 'Avg'} living:{' '}
+                <strong className="text-zinc-200">
+                  {formatCurrency(benchmark.totalMonthly)}/mo
+                </strong>{' '}
+                <span className="text-zinc-500">
+                  ({benchmark.monthCount} mo, excl. trips)
+                </span>
+              </>
+            ) : (
+              'No transactions match this filter yet'
+            )}
+          </span>
+        )}
+      </div>
+
       {/* Explicit Save Bar for confirmed phase changes */}
       {isDirty && (
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs">
@@ -317,12 +496,31 @@ export function PhaseBudgetEditor({
               ))}
 
               <tr className="bg-zinc-950/30 font-medium">
-                <td className="py-2 pr-4 text-zinc-400">Living Subtotal</td>
-                {phases.map((phase) => (
-                  <td key={phase.phase_id} className="num px-2 py-2 text-right text-zinc-300">
-                    {formatCurrency(getPhaseTotals(phaseBudgets, phase.phase_id).expenses)}
-                  </td>
-                ))}
+                <td className="py-2 pr-4 text-zinc-400">
+                  Living Subtotal
+                  {benchmark && benchmark.monthCount > 0 && (
+                    <div className="num text-[10px] font-normal text-zinc-500">
+                      hist. {benchMetric}: {formatCurrency(benchmark.totalMonthly)}/mo
+                    </div>
+                  )}
+                </td>
+                {phases.map((phase) => {
+                  const living = getPhaseTotals(phaseBudgets, phase.phase_id).expenses;
+                  const underHist =
+                    benchmark &&
+                    benchmark.monthCount > 0 &&
+                    living < benchmark.totalMonthly;
+                  return (
+                    <td
+                      key={phase.phase_id}
+                      className={`num px-2 py-2 text-right ${
+                        underHist ? 'text-rose-400' : 'text-zinc-300'
+                      }`}
+                    >
+                      {formatCurrency(living)}
+                    </td>
+                  );
+                })}
               </tr>
 
               {savingsCategories.map((category) => (
@@ -581,37 +779,63 @@ export function PhaseBudgetEditor({
 
           {/* Inline Category Rows */}
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
-            {activePhaseRows.map((row) => (
-              <div
-                key={row.id}
-                className="group relative rounded-lg border border-zinc-800/80 bg-zinc-950/50 p-2.5"
-              >
-                <div className="flex items-center justify-between gap-1">
-                  <span className="truncate text-[11px] text-zinc-400">
-                    {row.category}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => onRemoveCategory(row.id)}
-                    className="rounded p-0.5 text-zinc-600 opacity-0 transition hover:text-rose-400 group-hover:opacity-100"
-                    title={`Remove ${row.category}`}
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
+            {activePhaseRows.map((row) => {
+              const isExpense = row.type.toLowerCase() === 'expense';
+              const histVal =
+                isExpense && benchmark && benchmark.monthCount > 0
+                  ? benchmark.byCategory.get(row.category) ?? 0
+                  : null;
+              const underHist = histVal !== null && histVal > 0 && row.monthly_amount < histVal;
+
+              return (
+                <div
+                  key={row.id}
+                  className="group relative rounded-lg border border-zinc-800/80 bg-zinc-950/50 p-2.5"
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="truncate text-[11px] text-zinc-400">
+                      {row.category}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onRemoveCategory(row.id)}
+                      className="rounded p-0.5 text-zinc-600 opacity-0 transition hover:text-rose-400 group-hover:opacity-100"
+                      title={`Remove ${row.category}`}
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                  <input
+                    type="number"
+                    min={0}
+                    step={10}
+                    value={row.monthly_amount}
+                    onChange={(e) => {
+                      const parsed = Number(e.target.value);
+                      onUpdateRow(row.id, Number.isFinite(parsed) ? Math.max(0, parsed) : 0);
+                    }}
+                    className="num mt-1 w-full rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-sm text-zinc-100 outline-none focus:border-emerald-500/70"
+                  />
+                  {histVal !== null && histVal > 0 && (
+                    <div className="mt-1 flex items-center justify-between text-[10px]">
+                      <span className={`num ${underHist ? 'text-rose-400' : 'text-zinc-500'}`}>
+                        {benchMetric}: {formatCurrency(histVal)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateRow(row.id, Math.round(histVal / 10) * 10)
+                        }
+                        className="text-zinc-500 hover:text-emerald-400"
+                        title="Set cap to historical value (rounded to $10)"
+                      >
+                        Use
+                      </button>
+                    </div>
+                  )}
                 </div>
-                <input
-                  type="number"
-                  min={0}
-                  step={10}
-                  value={row.monthly_amount}
-                  onChange={(e) => {
-                    const parsed = Number(e.target.value);
-                    onUpdateRow(row.id, Number.isFinite(parsed) ? Math.max(0, parsed) : 0);
-                  }}
-                  className="num mt-1 w-full rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-sm text-zinc-100 outline-none focus:border-emerald-500/70"
-                />
-              </div>
-            ))}
+              );
+            })}
 
             {/* Add Category Control */}
             {missingCoreCategories.length > 0 && (
