@@ -7,6 +7,7 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import { ActualsHealthCheck } from './components/ActualsHealthCheck';
+import { AnnualSavingsSummary } from './components/AnnualSavingsSummary';
 import { AssumptionsDrawer } from './components/AssumptionsDrawer';
 import { CashFlowChart } from './components/CashFlowChart';
 import { HistoryDashboard } from './components/HistoryDashboard';
@@ -542,7 +543,9 @@ export default function App() {
 
         {snapshot && summary && (
           <>
-            <KpiBar config={snapshot.config} summary={summary} />
+            {activeTab !== 'budget' && (
+              <KpiBar config={snapshot.config} summary={summary} />
+            )}
 
             {activeTab === 'dashboard' && (
               <div className="space-y-5">
@@ -556,24 +559,30 @@ export default function App() {
             )}
 
             {activeTab === 'budget' && (
-              <PhaseBudgetEditor
-                phases={snapshot.phases}
-                phaseBudgets={snapshot.phaseBudgets}
-                planRows={summary.rows}
-                transactions={snapshot.transactions}
-                trips={summary.trips}
-                isDirty={phasesDirty}
-                isSaving={savingCount > 0}
-                onSaveToSheet={handleSavePhasesToSheet}
-                onDiscardChanges={handleDiscardPhaseChanges}
-                onUpdateRow={handleUpdatePhaseRow}
-                onAddCategory={handleAddCategory}
-                onRemoveCategory={handleRemoveCategory}
-                onCreatePhase={handleCreatePhase}
-                onUpdatePhaseMeta={handleUpdatePhaseMeta}
-                onDeletePhase={handleDeletePhase}
-                onToggleTrip={handleToggleTrip}
-              />
+              <div className="space-y-5">
+                <AnnualSavingsSummary
+                  rows={summary.rows}
+                  config={snapshot.config}
+                />
+                <PhaseBudgetEditor
+                  phases={snapshot.phases}
+                  phaseBudgets={snapshot.phaseBudgets}
+                  planRows={summary.rows}
+                  transactions={snapshot.transactions}
+                  trips={summary.trips}
+                  isDirty={phasesDirty}
+                  isSaving={savingCount > 0}
+                  onSaveToSheet={handleSavePhasesToSheet}
+                  onDiscardChanges={handleDiscardPhaseChanges}
+                  onUpdateRow={handleUpdatePhaseRow}
+                  onAddCategory={handleAddCategory}
+                  onRemoveCategory={handleRemoveCategory}
+                  onCreatePhase={handleCreatePhase}
+                  onUpdatePhaseMeta={handleUpdatePhaseMeta}
+                  onDeletePhase={handleDeletePhase}
+                  onToggleTrip={handleToggleTrip}
+                />
+              </div>
             )}
 
             {activeTab === 'trips' && (
